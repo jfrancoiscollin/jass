@@ -370,7 +370,7 @@ void test_synthetic_tt_halfmove_clock_alias_probe_v1() {
     generate_legal_moves(root_low, legal);
     JASS_CHECK(!legal.empty());
     if (legal.empty()) return;
-    const Move first = legal.front();
+    const Move first = legal[0];
     JASS_CHECK_EQ(first.from, static_cast<Square>(50));
     JASS_CHECK_EQ(first.num_captures, 0);
     JASS_CHECK(!first.promotes);
