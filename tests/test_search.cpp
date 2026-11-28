@@ -13,6 +13,7 @@
 #include "test_framework.hpp"
 
 #include "eval.hpp"
+#include "egdb_bridge.hpp"
 #include "movegen.hpp"
 #include "position.hpp"
 #include "search.hpp"
@@ -23,6 +24,8 @@
 #include "zobrist.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <locale>
 #include <stdexcept>
@@ -341,6 +344,96 @@ void test_fifty_move_root_returns_a_legal_move() {
     JASS_CHECK(!legal.empty());
     JASS_CHECK(list_contains(legal, r.best_move));
     JASS_CHECK(r.best_move.from != NO_SQUARE);
+}
+
+void test_synthetic_tt_halfmove_clock_alias_probe_v1() {
+    // Frozen synthetic probe: search() creates a genuine Exact entry at clock
+    // 1, then an otherwise identical child at clock 49 consumes it. The root
+    // clock is injected directly; this is not a replayed game history.
+    const bool configured_egdb = [] {
+        const char* const names[] = {
+            "JASS_EGDB_PATH", "JASS_EGDB_MTC_PATH"};
+        for (const char* name : names) {
+            const char* value = std::getenv(name);
+            if (value != nullptr && value[0] != '\0') return true;
+        }
+        return false;
+    }();
+    if (configured_egdb || egdb::available() || egdb::available_mtc()) {
+        std::printf(
+            "TT_CLOCK_ALIAS_PROBE {\"status\":\"INCONCLUSIVE_EXTERNAL_EGDB\"}\n");
+        return;
+    }
+
+    const Position root_low = parse("W:WK50:BK1-10");
+    MoveList legal;
+    generate_legal_moves(root_low, legal);
+    JASS_CHECK(!legal.empty());
+    if (legal.empty()) return;
+    const Move first = legal[0];
+    JASS_CHECK_EQ(first.from, static_cast<Square>(50));
+    JASS_CHECK_EQ(first.num_captures, 0);
+    JASS_CHECK(!first.promotes);
+    if (first.from != 50 || first.num_captures != 0 || first.promotes) return;
+
+    const Position child_low = root_low.after(first);
+    Position root_high = root_low;
+    root_high.set_halfmove_clock(48);
+    const Position child_high = root_high.after(first);
+    JASS_CHECK_EQ(child_low.halfmove_clock(), 1);
+    JASS_CHECK_EQ(child_high.halfmove_clock(), 49);
+    JASS_CHECK_EQ(zobrist_hash(child_low), zobrist_hash(child_high));
+
+    SearchLimits seed_limits;
+    seed_limits.max_depth = 1;
+    seed_limits.threads = 1;
+    seed_limits.nnue = nullptr;
+    TranspositionTable warm_tt;
+    warm_tt.resize_mb(seed_limits.tt_mb);
+    const SearchResult seed = search(child_low, seed_limits, warm_tt);
+    TTEntry seeded_entry;
+    const bool seeded_exact =
+        warm_tt.probe(zobrist_hash(child_low), seeded_entry)
+        && seeded_entry.bound() == Bound::Exact
+        && seeded_entry.depth >= 1;
+    JASS_CHECK_EQ(seed.completed_depth, 1);
+    JASS_CHECK(seeded_exact);
+    if (!seeded_exact || seed.completed_depth != 1) return;
+
+    SearchLimits compare_limits;
+    compare_limits.max_depth = 2;
+    compare_limits.threads = 1;
+    compare_limits.nnue = nullptr;
+    const SearchResult warm = search(root_high, compare_limits, warm_tt);
+    TranspositionTable cold_tt;
+    cold_tt.resize_mb(compare_limits.tt_mb);
+    const SearchResult cold = search(root_high, compare_limits, cold_tt);
+    const bool comparable = warm.completed_depth == 2
+                         && cold.completed_depth == 2
+                         && warm.tt_hits > 0;
+    JASS_CHECK_EQ(warm.completed_depth, 2);
+    JASS_CHECK_EQ(cold.completed_depth, 2);
+    JASS_CHECK(warm.tt_hits > 0);
+    const bool different = warm.score != cold.score
+                        || !(warm.best_move == cold.best_move);
+    std::printf(
+        "TT_CLOCK_ALIAS_PROBE {\"status\":\"%s\",\"warm_score\":%d,"
+        "\"cold_score\":%d,\"warm_move\":%u-%u,\"cold_move\":%u-%u,"
+        "\"warm_depth\":%d,\"cold_depth\":%d,\"warm_nodes\":%llu,"
+        "\"cold_nodes\":%llu,\"warm_tt_hits\":%llu,\"cold_tt_hits\":%llu}\n",
+        !comparable ? "SYNTHETIC_CLOCK_ALIAS_PROBE_INCONCLUSIVE_V1"
+        : different ? "SYNTHETIC_CLOCK_ALIAS_EFFECT_OBSERVED_V1"
+                    : "SYNTHETIC_CLOCK_ALIAS_NO_EFFECT_OBSERVED_V1",
+        warm.score, cold.score,
+        static_cast<unsigned>(warm.best_move.from),
+        static_cast<unsigned>(warm.best_move.to),
+        static_cast<unsigned>(cold.best_move.from),
+        static_cast<unsigned>(cold.best_move.to),
+        warm.completed_depth, cold.completed_depth,
+        static_cast<unsigned long long>(warm.nodes),
+        static_cast<unsigned long long>(cold.nodes),
+        static_cast<unsigned long long>(warm.tt_hits),
+        static_cast<unsigned long long>(cold.tt_hits));
 }
 
 void test_qsearch_avoids_horizon_effect() {
@@ -987,6 +1080,7 @@ void run_search_tests() {
     test_split_rngs_keep_openings_independent_of_exploration();
     test_repeated_root_returns_a_legal_move();
     test_fifty_move_root_returns_a_legal_move();
+    test_synthetic_tt_halfmove_clock_alias_probe_v1();
     test_qsearch_avoids_horizon_effect();
     test_search_score_reflects_material_lead();
     test_search_returns_pv_starting_with_best_move();
