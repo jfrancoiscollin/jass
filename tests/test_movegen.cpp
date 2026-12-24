@@ -144,6 +144,25 @@ void test_man_promotes_at_end_of_capture() {
 // -----------------------------------------------------------------------------
 // Captures — kings
 // -----------------------------------------------------------------------------
+void test_existing_king_capture_to_promotion_rank() {
+    // A king ending a capture on its own promotion rank remains a king,
+    // but no new promotion takes place (important for search and labels).
+    for (const auto& fen : {"B:W41:BK19", "W:WK32:B10"}) {
+        const Position p = parse(fen);
+        MoveList ml;
+        generate_legal_moves(p, ml);
+        JASS_CHECK_EQ(ml.size(), static_cast<std::size_t>(1));
+        if (ml.size() != 1) continue;
+        const bool black = p.side_to_move() == Color::Black;
+        JASS_CHECK(contains_capture(ml, black ? 19 : 32, black ? 46 : 5,
+                                    {static_cast<Square>(black ? 41 : 10)}));
+        JASS_CHECK(!ml[0].promotes);
+        const auto next = p.after(ml[0]);
+        JASS_CHECK(next.piece_at(black ? 46 : 5) ==
+                   (black ? Piece::BlackKing : Piece::WhiteKing));
+    }
+}
+
 void test_king_capture_multiple_landings() {
     // White king at 33, black man at 28 on the NW diagonal. The king may
     // land on any empty square strictly past the captured piece — i.e. one
@@ -321,6 +340,7 @@ void run_movegen_tests() {
     test_man_through_promotion_no_promote();
     test_man_promotes_at_end_of_capture();
     test_king_capture_multiple_landings();
+    test_existing_king_capture_to_promotion_rank();
     test_king_equivalent_capture_paths_are_deduplicated();
     test_after_clears_captures_and_flips_stm();
     test_composed_halfmove_clock_hash_alias();
