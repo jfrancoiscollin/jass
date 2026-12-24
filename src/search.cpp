@@ -1103,6 +1103,7 @@ int Searcher::negamax(const Position& pos, int depth, int ply,
         const int NMP_MIN_DEPTH  = params.nmp_min_depth;
         const int NMP_MIN_PIECES = params.nmp_min_pieces;
         if (depth >= NMP_MIN_DEPTH
+            && !tactical
             && !was_null
             && !is_mate_score(beta)
             && !(eg && params.eg_no_nmp)) {     // endgame regime: NMP off (zugzwang)
