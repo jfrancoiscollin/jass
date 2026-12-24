@@ -1,3 +1,4 @@
+#include "distance.hpp"
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Jean-François Collin
 
@@ -136,12 +137,17 @@ Bitboard man_attacks(Bitboard men, Bitboard empty) noexcept {
 struct EvalMasks {
     std::array<Bitboard, 10> row{};
     std::array<Bitboard, 10> col{};
+    std::array<Bitboard, 4> rbits{}, cbits{};
     Bitboard left{0};
     Bitboard right{0};
     EvalMasks() noexcept {
         for (int s = 1; s <= 50; ++s) {
             const Square sq = static_cast<Square>(s);
             const Bitboard bit = Bitboard{1} << square_to_bit(sq);
+            for(int k=0;k<4;++k) {
+                if(row_of(sq)&(1<<k)) rbits[k]|=bit;
+                if(col_of(sq)&(1<<k)) cbits[k]|=bit;
+            }
             row[static_cast<std::size_t>(row_of(sq))] |= bit;
             col[static_cast<std::size_t>(col_of(sq))] |= bit;
             (col_of(sq) < 5 ? left : right) |= bit;
@@ -149,6 +155,11 @@ struct EvalMasks {
     }
 };
 const EvalMasks g_emasks;
+int sum_coords(Bitboard b,const std::array<Bitboard,4>& masks) noexcept {
+    return popcount(b&masks[0])+2*popcount(b&masks[1])+
+           4*popcount(b&masks[2])+8*popcount(b&masks[3]);
+}
+
 
 // Scan's tempo-based game stage : wmg = tempo / 300, tempo = total MEN advancement
 // (Σ white-men row + Σ black-men (9−row)). Both fully-developed sides at the FMJD
@@ -158,11 +169,7 @@ double tempo_wmg(const Position& pos) noexcept {
     const Bitboard wm = pos.white_men(), bm = pos.black_men();
     // Σ_white row + Σ_black (9−row) = Σ_r r·(pc(wm&row_r) − pc(bm&row_r)) + 9·pc(bm).
     long tempo = 9L * popcount(bm);
-    for (int r = 1; r < 10; ++r) {
-        tempo += static_cast<long>(r)
-               * (popcount(wm & g_emasks.row[static_cast<std::size_t>(r)])
-                  - popcount(bm & g_emasks.row[static_cast<std::size_t>(r)]));
-    }
+    tempo += sum_coords(wm,g_emasks.rbits)-sum_coords(bm,g_emasks.rbits);
     const double w = static_cast<double>(tempo) / 300.0;
     return w < 0.0 ? 0.0 : (w > 1.0 ? 1.0 : w);
 }
@@ -345,16 +352,7 @@ void compute_extras(const Position& pos,
             const float c = static_cast<float>(col_of(s));
             return (4.5f - std::fabs(r - 4.5f)) + (4.5f - std::fabs(c - 4.5f));
         };
-        auto min_dist = [](Square ks, Bitboard targets) -> int {
-            const int kr = row_of(ks), kc = col_of(ks);
-            int best = 9;
-            for (Bitboard b = targets; b; ) {
-                const Square t = pop_lsb(b);
-                const int d = std::max(std::abs(row_of(t) - kr), std::abs(col_of(t) - kc));
-                if (d < best) best = d;
-            }
-            return best;
-        };
+        auto min_dist = [](Square ks, Bitboard targets) -> int { return distance::hybrid(ks, targets); };
         const Bitboard whites = pos.white_men() | pos.white_kings();
         const Bitboard blacks = pos.black_men() | pos.black_kings();
         float bk_c = 0, wk_c = 0, bk_p = 0, wk_p = 0;
@@ -420,12 +418,7 @@ void compute_extras(const Position& pos,
 #ifdef JASS_SCAN_PARITY
     // Scan parity : absolute men-skew (lopsided wings) + king material split.
     auto skew_abs = [](Bitboard men) -> float {
-        // Σ(2·col − 9) = Σ_c (2c−9)·popcount(men & col_c). Same integer sum.
-        long s = 0;
-        for (int c = 0; c < 10; ++c)
-            s += static_cast<long>(2 * c - 9)
-               * popcount(men & g_emasks.col[static_cast<std::size_t>(c)]);
-        return static_cast<float>(s < 0 ? -s : s);
+        return static_cast<float>(std::abs(2*sum_coords(men,g_emasks.cbits)-9*popcount(men)));
     };
     out[EXTRA_BK_SKEWABS] = skew_abs(pos.black_men());
     out[EXTRA_WK_SKEWABS] = skew_abs(pos.white_men());
@@ -567,6 +560,22 @@ std::optional<ScanWeights> load_scan_weights(const std::string& path,
     return w;
 }
 
+// Compact the private runtime copy only; public ScanWeights loaders retain
+// their original dense/remap representation for diagnostics and adapters.
+ScanEvalNetwork::ScanEvalNetwork(ScanWeights w) : w_(std::move(w)) {
+    if (w_.remap.empty() &&
+            w_.remap8.empty() && w_.fm_rank == 0) {
+        bool fit = true;
+        for (auto v : w_.pat)
+            if(v.mg < -32768 || v.mg > 32767 || v.eg < -32768 || v.eg > 32767) {fit=false;break;}
+        if(fit) {
+            w_.mtdp_pat16.reserve(w_.pat.size());
+            for(auto v : w_.pat) w_.mtdp_pat16.push_back({static_cast<std::int16_t>(v.mg), static_cast<std::int16_t>(v.eg)});
+            std::vector<PatPair>().swap(w_.pat);
+        }
+    }
+}
+
 int ScanEvalNetwork::evaluate(const Position& pos) const noexcept {
     // Patterns (sparse one-hots, base-3), recomputed from scratch. Occupancy is
     // men-only or men|kings (pat_black/pat_white) per the king-aware switch. The
@@ -636,6 +645,16 @@ int ScanEvalNetwork::evaluate_with_idx(const Position& pos,
             smg += pw.mg;
             seg += pw.eg;
         }
+    } else if (!w_.mtdp_pat16.empty()) {
+        for (std::size_t i = 0; i < PF && i < pattern_jass::NUM_PATTERNS; ++i)
+            __builtin_prefetch(&w_.mtdp_pat16[cols[i]]);
+        for (std::size_t i = 0; i < pattern_jass::NUM_PATTERNS; ++i) {
+            if (i + PF < pattern_jass::NUM_PATTERNS)
+                __builtin_prefetch(&w_.mtdp_pat16[cols[i + PF]]);
+            const PatPair16& pw = w_.mtdp_pat16[cols[i]];
+            smg += pw.mg;
+            seg += pw.eg;
+        }
     } else {
         for (std::size_t i = 0; i < PF && i < pattern_jass::NUM_PATTERNS; ++i)
             __builtin_prefetch(&w_.pat[cols[i]]);
@@ -649,6 +668,29 @@ int ScanEvalNetwork::evaluate_with_idx(const Position& pos,
     }
     double pat_mg = static_cast<double>(smg), pat_eg = static_cast<double>(seg);
 
+    double ext_mg=0.0,ext_eg=0.0;
+#if defined(JASS_SCAN_PARITY)
+    if(!(pos.black_kings()|pos.white_kings())) {
+        const auto bm=pos.black_men(), wm=pos.white_men();
+        const int nb=popcount(bm),nw=popcount(wm);
+        const auto empty=pos.empties();
+        const int mb=popcount(shift_sw(bm)&empty)+popcount(shift_se(bm)&empty);
+        const int mw=popcount(shift_nw(wm)&empty)+popcount(shift_ne(wm)&empty);
+        const int balb=2*popcount(bm&g_emasks.left)-nb;
+        const int balw=2*popcount(wm&g_emasks.left)-nw;
+        const int skb=std::abs(2*sum_coords(bm,g_emasks.cbits)-9*nb);
+        const int skw=std::abs(2*sum_coords(wm,g_emasks.cbits)-9*nw);
+        const auto add=[&](int i,int x){
+            ext_mg+=static_cast<double>(w_.ext_mg[i])*static_cast<double>(x);
+            ext_eg+=static_cast<double>(w_.ext_eg[i])*static_cast<double>(x);
+        };
+        add(EXTRA_BLACK_MEN,nb); add(EXTRA_WHITE_MEN,nw);
+        add(EXTRA_BLACK_MOB,mb); add(EXTRA_WHITE_MOB,mw);
+        add(EXTRA_BLACK_BAL,balb); add(EXTRA_WHITE_BAL,balw);
+        add(EXTRA_BK_SKEWABS,skb); add(EXTRA_WK_SKEWABS,skw);
+    } else
+#endif
+    {
     // Dense extras (king PST, material, mobility, balance).
     std::array<float, NUM_EXTRAS> extras{};
     compute_extras(pos, extras);
@@ -658,7 +700,6 @@ int ScanEvalNetwork::evaluate_with_idx(const Position& pos,
     // byte-identical (x+0.0 == x) : iterate the king squares (ascending bit →
     // ascending index, black [0..49] then white [50..99]) for the PST one-hots,
     // then the dense tail [100..NUM_EXTRAS). Skips the ~96 zero FMAs per node.
-    double ext_mg = 0.0, ext_eg = 0.0;
     for (Bitboard b = pos.black_kings(); b; ) {
         const std::size_t e =
             static_cast<std::size_t>(EXTRA_BK_PST_BASE + square_to_bit(pop_lsb(b)));
@@ -678,6 +719,7 @@ int ScanEvalNetwork::evaluate_with_idx(const Position& pos,
         ext_eg += static_cast<double>(w_.ext_eg[e]) * x;
     }
 
+    }
     // Phase interpolation : sharpenable ramp (default = legacy stage/40).
 #ifdef JASS_TEMPO_STAGE
     const double wmg = tempo_wmg(pos);            // Scan's man-advancement phase

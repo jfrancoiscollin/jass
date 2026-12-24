@@ -314,11 +314,37 @@ void test_evaluate_with_idx_matches_evaluate() {
     }
 }
 
+// Check lossless runtime packing against the independent palette path, including
+// the signed int16 boundaries and a value that requires the original int32 path.
+void test_runtime_packing_exact_and_fallback() {
+    const Position positions[] = {Position::start_position(),
+        parse("W:WK28,31:BK33,1"), parse("B:WK50:BK1"),
+        parse("W:W31,32,33,34,35:B16,17,18,19,20")};
+    for (bool overflow : {false, true}) {
+        ScanWeights w = zero_weights(1000);
+        for (const auto& pos : positions) {
+            std::array<std::uint32_t, pattern_jass::NUM_PATTERNS> idx{};
+            pattern_jass::extract_all(pat_black(pos), pat_white(pos), idx);
+            for (std::size_t i = 0; i < idx.size(); ++i) {
+                w.pat[pattern_jass::pattern_offsets()[i] + (idx[i] % pattern_jass::BUCKETS_PER_PATTERN)] = {overflow ? 32768 : 32767, -32768};
+            }
+        }
+        ScanWeights palette = w;
+        compact_scan_weights(palette);
+        ScanEvalNetwork candidate(std::move(w));
+        ScanEvalNetwork reference(std::move(palette));
+        for (const auto& pos : positions) {
+            JASS_CHECK_EQ(candidate.evaluate(pos), reference.evaluate(pos));
+        }
+    }
+}
+
 }  // namespace
 
 void run_scan_eval_tests() {
     test_update_all_matches_extract();
     test_evaluate_with_idx_matches_evaluate();
+    test_runtime_packing_exact_and_fallback();
     test_extras_start_position();
     test_extras_king_pst_one_hot();
     test_conditional_context_v2_exact_tactics_and_symmetry();

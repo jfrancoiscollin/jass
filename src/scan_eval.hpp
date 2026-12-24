@@ -248,7 +248,10 @@ inline constexpr std::uint32_t V_KING_BIT    = 0x00000100U;
 // format is unchanged (still [pat_mg | pat_eg] blocks) — the loader interleaves.
 struct PatPair { std::int32_t mg = 0, eg = 0; };
 
+struct PatPair16 { std::int16_t mg = 0, eg = 0; };
+
 struct ScanWeights {
+    std::vector<PatPair16> mtdp_pat16;
     std::uint32_t scale = 1000;
     std::vector<PatPair> pat;           // size n_pat, pat[i] = {mg_i, eg_i}
     // B2 V1 — optional in-memory dense compaction (env JASS_DENSE_REMAP=1).
@@ -286,7 +289,7 @@ void compact_scan_weights(ScanWeights& w);
 
 class ScanEvalNetwork : public INetwork {
 public:
-    explicit ScanEvalNetwork(ScanWeights w) : w_(std::move(w)) {}
+    explicit ScanEvalNetwork(ScanWeights w);
     int evaluate(const Position& pos) const noexcept override;
 
     // Accumulator fast path : same eval as evaluate(pos) but with the 32
@@ -299,7 +302,7 @@ public:
 
     std::uint32_t scale() const noexcept { return w_.scale; }
     std::size_t   count() const noexcept {
-        return 2 * (w_.pat.size() + NUM_EXTRAS);
+        return 2 * ((w_.mtdp_pat16.empty()?w_.pat.size():w_.mtdp_pat16.size()) + NUM_EXTRAS);
     }
 
 private:
