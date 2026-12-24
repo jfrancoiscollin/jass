@@ -281,6 +281,8 @@ add_library(jass_lib STATIC
 # unit's public token. src/conversion_head.cpp exposes the wrapper symbol.
 set_source_files_properties(src/scan_eval.cpp PROPERTIES
     COMPILE_DEFINITIONS "load_eval_network=load_eval_network_base")
+# Cumulative MTDP: exact degenerate capture ordering and initialization avoidance.
+set_source_files_properties(src/search.cpp PROPERTIES COMPILE_DEFINITIONS "R1;R2")
 target_include_directories(jass_lib PUBLIC src)
 target_link_libraries(jass_lib PRIVATE jass_warnings jass_simd)
 

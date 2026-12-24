@@ -33,7 +33,18 @@
 #include <utility>
 #include <vector>
 
+#include <optional>
+#include <memory>
+#include <cassert>
 namespace jass {
+#ifdef L_PROFILE
+thread_local uint64_t l_eligible=0,l_cmp_full=0,l_cmp_done=0,l_order_calls=0;
+#endif
+#ifdef R_PROFILE
+thread_local uint64_t r_orders=0,r_tiny=0,r_capt=0,r_skipped_cmp=0,r_tt_cmp=0;
+#endif
+
+
 
 namespace {
 
@@ -234,7 +245,18 @@ inline void hoist_move(MoveList& moves, const Move& priority) {
 // History heuristic: a flat from/to table accumulates a depth^2 bonus every
 // time a quiet move causes a beta cutoff. Quiet moves with the highest
 // history are tried first among the rest.
+// Own one stable buffer for each simultaneously live mutable list.
+// A lease uses active nesting, not logical ply (reentry/verification may reuse ply).
+struct MoveListPool {
+    std::vector<std::unique_ptr<MoveList>> slots;
+    std::size_t active=0;
+    MoveList& take(){if(active==slots.size())slots.emplace_back(std::make_unique<MoveList>());auto& list=*slots[active++];list.clear();return list;}
+    void release(MoveList* list) noexcept {assert(active && slots[active-1].get()==list);--active;}
+    ~MoveListPool(){assert(active==0);}
+    struct Lease {MoveListPool& pool;MoveList& list;explicit Lease(MoveListPool&p):pool(p),list(p.take()){}~Lease(){pool.release(&list);}Lease(const Lease&)=delete;Lease& operator=(const Lease&)=delete;};
+};
 struct Searcher {
+    MoveListPool move_pool;
     TranspositionTable* tt{nullptr};
     std::uint64_t       nodes{0};
     std::uint64_t       cutoffs{0};            // DIAG #1 : beta cutoffs totaux
@@ -366,7 +388,7 @@ struct Searcher {
     int negamax    (const Position& pos, int depth, int ply, int alpha, int beta);
     int quiescence (const Position& pos,            int ply, int alpha, int beta,
                     int forcing_left = 0, int promo_left = 0, int threat_left = 0,
-                    int sac_left = 0);
+                    int sac_left = 0, const MoveList* precomputed = nullptr);
 
     // Wrap the leaf eval so the rest of the code doesn't have to branch.
     // When `mlpq_nnue` is set, the per-ply accumulator is up-to-date
@@ -558,9 +580,36 @@ inline void order_moves(MoveList& moves, const Searcher& s, int ply,
                         const Move& prev_move) {
     BD_TIME(move_ordering);
     const std::size_t n = moves.size();
+#ifdef R_PROFILE
+    ++r_orders;
+#endif
+#ifdef R1
+    if(n<=1){
+#ifdef R_PROFILE
+        ++r_tiny;
+#endif
+        return;
+    }
+    if(moves[0].is_capture()){
+#ifdef R_PROFILE
+        ++r_capt; r_skipped_cmp+=n*(n-1)/2;
+#endif
+        if(tt_hit)for(std::size_t i=0;i<n;++i){
+#ifdef R_PROFILE
+            ++r_tt_cmp;
+#endif
+            if(moves[i]==tt_move){if(i)std::swap(moves[0],moves[i]);break;}
+        }
+        return;
+    }
+#endif
     // Keep the allocation-free hot path for normal branching, but never index
     // past the fixed stack buffer when a pathological capture fan exceeds 256.
+#ifdef R2
+    std::array<int, 256> stack_scores;
+#else
     std::array<int, 256> stack_scores{};
+#endif
     std::vector<int> overflow_scores;
     int* scores = stack_scores.data();
     if (n > stack_scores.size()) {
@@ -619,7 +668,8 @@ static bool opponent_can_capture(const Position& pos) {
 }
 
 int Searcher::quiescence(const Position& pos, int ply, int alpha, int beta,
-                         int forcing_left, int promo_left, int threat_left, int sac_left) {
+                         int forcing_left, int promo_left, int threat_left, int sac_left,
+                         const MoveList* precomputed) {
     if (stopped) return 0;
     ++qnodes;
     ++qsearch_calls;
@@ -643,10 +693,22 @@ int Searcher::quiescence(const Position& pos, int ply, int alpha, int beta,
     if (check_exact_node_budget()) return finish(0, "qsearch_node_limit");
     if ((nodes & 0x3FF) == 0 && check_stop()) return finish(0, "qsearch_stop");
 
-    MoveList moves;
-    gen_moves(pos, moves);
+    std::optional<MoveListPool::Lease> owned;
+    bool deferred_calm=false;
+    if (!precomputed) {
+        if (!trace && forcing_left<=0 && promo_left<=0 && (threat_left<=0 || ply>=MAX_PLY-4)) {
+            if (!has_any_capture(pos)) {
+                const Color us=pos.side_to_move();const Bitboard men=pos.men_of(us), kings=pos.kings_of(us);
+                const Bitboard quiet=(us==Color::White ? shift_nw(men)|shift_ne(men) : shift_sw(men)|shift_se(men)) | reach_all_dirs(kings);
+                if (quiet & pos.empties()) {deferred_calm=true;}
+            }
+        }
+        if (!deferred_calm) {owned.emplace(move_pool);gen_moves(pos,owned->list);}
+    }
+    static const MoveList empty_moves;
+    const MoveList& moves = precomputed ? *precomputed : deferred_calm ? empty_moves : owned->list;
     if (trace) trace->qsearch_legal_moves = moves.size();
-    if (moves.empty()) {
+    if (!deferred_calm && moves.empty()) {
         ++terminal_hits;
         if (depth_one_trace) ++depth_one_trace->terminal_hits;
         if (trace) trace->terminal_hit = true;
@@ -656,7 +718,7 @@ int Searcher::quiescence(const Position& pos, int ply, int alpha, int beta,
     // generate_legal_moves either returns *all* maximum-length captures or
     // *all* quiet moves — never a mix. So a single check on the first move
     // tells us whether the position is calm.
-    if (!moves[0].is_capture()) {
+    if (deferred_calm || !moves[0].is_capture()) {
         if (trace)
             trace->qsearch_opponent_threat =
                 has_any_capture(pos, opposite(pos.side_to_move()));
@@ -719,10 +781,11 @@ int Searcher::quiescence(const Position& pos, int ply, int alpha, int beta,
                 ? "qsearch_stand_pat_beta_cutoff" : "qsearch_stand_pat");
         int best = stand;
         if (best > alpha) alpha = best;
-        for (const auto& m : moves) {                    // forcing/promo : all quiet
-            const Position child   = after_timed(pos, m);
-            const bool     is_sac  = forcing_left > 0 && qs_leaves_forced_capture(child);
-            const bool     is_promo= promo_left   > 0 && qs_promo_progress(pos, m, promo_left);
+        if (forcing_left > 0 || promo_left > 0) for (const auto& m : moves) {             // forcing/promo : all quiet
+            const bool is_promo = promo_left > 0 && qs_promo_progress(pos, m, promo_left);
+            if (forcing_left <= 0 && !is_promo) { continue; }
+            const Position child = after_timed(pos, m);
+            const bool is_sac = forcing_left > 0 && qs_leaves_forced_capture(child);
             if (!is_sac && !is_promo) continue;
             if (trace) ++trace->qsearch_moves_searched;
             push_accumulator(ply, pos, m, child);
@@ -735,7 +798,8 @@ int Searcher::quiescence(const Position& pos, int ply, int alpha, int beta,
         }
         // Scan's SELECTIVE sacrifices (a handful of positional man sacs).
         if (sacs_on && alpha < beta) {
-            MoveList sacs;
+            MoveListPool::Lease sac_lease(move_pool);
+            MoveList& sacs=sac_lease.list;
             scan_add_sacs(pos, sacs);
             if (trace) trace->qsearch_selective_sacs = sacs.size();
             for (std::size_t i = 0; i < sacs.size(); ++i) {
@@ -896,7 +960,8 @@ int Searcher::negamax(const Position& pos, int depth, int ply,
 
     // 2. Mate / leaf detection. At the horizon we hand off to quiescence
     //    so a forced capture pending at the leaf is not silently misvalued.
-    MoveList moves;
+    MoveListPool::Lease negamax_lease(move_pool);
+    MoveList& moves=negamax_lease.list;
     gen_moves(pos, moves);
     if (moves.empty()) {
         ++terminal_hits;
@@ -907,7 +972,7 @@ int Searcher::negamax(const Position& pos, int depth, int ply,
         }
         return -MATE_SCORE + ply;
     }
-    if (depth <= 0)    return quiescence(pos, ply, alpha, beta, params.qs_forcing_depth, params.qs_promo_depth, (params.qs_threat_ext || params.scan_threat_reentry) ? 1 : 0, params.qs_sacs ? (params.qs_sacs_depth0_only ? 1 : 8) : 0);
+    if (depth <= 0)    return quiescence(pos, ply, alpha, beta, params.qs_forcing_depth, params.qs_promo_depth, (params.qs_threat_ext || params.scan_threat_reentry) ? 1 : 0, params.qs_sacs ? (params.qs_sacs_depth0_only ? 1 : 8) : 0, &moves);
 
     // Shared, lazily-computed static eval for this node. RFP / NMP / razoring
     // all want it; compute at most once. A "tactical" node (a forced capture
@@ -1014,7 +1079,7 @@ int Searcher::negamax(const Position& pos, int depth, int ply,
         const int eval   = static_eval();
         const int margin = params.razor_margin * depth;
         if (eval + margin <= alpha) {
-            const int q = quiescence(pos, ply, alpha, beta, params.qs_forcing_depth, params.qs_promo_depth, params.qs_threat_ext ? 1 : 0, params.qs_sacs ? (params.qs_sacs_depth0_only ? 1 : 8) : 0);
+            const int q = quiescence(pos, ply, alpha, beta, params.qs_forcing_depth, params.qs_promo_depth, params.qs_threat_ext ? 1 : 0, params.qs_sacs ? (params.qs_sacs_depth0_only ? 1 : 8) : 0, &moves);
             if (q <= alpha) return q;
         }
     }
@@ -1112,7 +1177,30 @@ int Searcher::negamax(const Position& pos, int depth, int ply,
     }
 
     const Move prev_move = move_played[static_cast<std::size_t>(ply)];
-    order_moves(moves, *this, ply, tt_move, tt_move_valid, prev_move);
+    std::array<int,48> lazy_scores;
+    // Freeze original scores before recursive work can update history.
+    const bool may_singular = tt_hit && tt_move_valid && depth >= params.singular_min_depth && tt_entry.depth >= depth-3 && tt_entry.bound()!=Bound::Upper && !is_mate_score(score_from_tt(tt_entry.score,ply));
+    const bool may_probcut = params.probcut_min_depth>0 && depth>=params.probcut_min_depth && (beta-alpha)==1 && !was_null && !is_mate_score(beta);
+    const bool may_multicut = params.multicut_min_depth>0 && depth>=params.multicut_min_depth && (beta-alpha)==1 && !was_null && !is_mate_score(beta) && !tactical;
+    const bool lazy = moves.size()>1 && moves.size()<=lazy_scores.size() && !tactical && !may_singular && !may_probcut && !may_multicut;
+    auto lazy_step = [&](std::size_t i){
+        std::size_t best=i;
+        for(std::size_t j=i+1;j<moves.size();++j)if(lazy_scores[j]>lazy_scores[best])best=j;
+        if(best!=i){std::swap(moves[i],moves[best]);std::swap(lazy_scores[i],lazy_scores[best]);}
+#ifdef L_PROFILE
+        l_cmp_done+=moves.size()-i-1;
+#endif
+    };
+#ifdef L_PROFILE
+    ++l_order_calls;
+#endif
+    if(lazy){
+#ifdef L_PROFILE
+        ++l_eligible; l_cmp_full+=moves.size()*(moves.size()-1)/2;
+#endif
+        for(std::size_t i=0;i<moves.size();i++)lazy_scores[i]=order_score(*this,moves[i],ply,tt_move,tt_move_valid,prev_move);
+        lazy_step(0);
+    }else order_moves(moves,*this,ply,tt_move,tt_move_valid,prev_move);
 
     // 4. Search.
     const int alpha_orig = alpha;
@@ -1338,7 +1426,9 @@ int Searcher::negamax(const Position& pos, int depth, int ply,
     // Quiet moves actually searched (for the history malus on a beta cutoff).
     std::array<Move, 64> quiets_searched;
     int n_quiets_searched = 0;
-    for (const auto& m : moves) {
+    for (std::size_t ordered_index=0;ordered_index<moves.size();++ordered_index) {
+        if(lazy && ordered_index>0)lazy_step(ordered_index);
+        const Move& m=moves[ordered_index];
         // LMP : skip late quiet moves at shallow non-PV nodes. When the
         // improving heuristic is on and we are NOT improving, prune one step
         // earlier (the position is already trending the wrong way).

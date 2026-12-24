@@ -38,6 +38,12 @@ namespace jass {
 
 namespace {
 
+constexpr int mtdp_sq(int r,int c){return r>=0&&r<10&&c>=0&&c<10&&(r+c)%2?1+r*5+c/2:0;}
+constexpr auto mtdp_rays=[](){std::array<std::array<Bitboard,4>,51>a{};int dr[]={-1,-1,1,1},dc[]={-1,1,-1,1};for(int s=1;s<=50;s++){int r=(s-1)/5,c=((s-1)%5)*2+(r%2==0);for(int d=0;d<4;d++)for(int i=1;i<=9;i++){int q=mtdp_sq(r+i*dr[d],c+i*dc[d]);if(!q)break;a[s][d]|=1ULL<<(q-1);}}return a;}();
+inline Square mtdp_first(Bitboard b,int d){return static_cast<Square>(d<2?64-std::countl_zero(b):1+std::countr_zero(b));}
+inline Bitboard mtdp_prefix(int s,int d,Bitboard occ){Bitboard ray=mtdp_rays[s][d];auto hits=ray&occ;if(hits){auto q=mtdp_first(hits,d);ray&=~(square_bb(q)|mtdp_rays[q][d]);}return ray;}
+inline Square mtdp_pop(Bitboard& b,int d){auto q=mtdp_first(b,d);b&=~square_bb(q);return q;}
+
 // Per-chain DFS state. `friend_bb`/`enemy_bb` are immutable for a single
 // piece's exploration; `captured_bb`/`captured_list` track the running chain.
 struct CaptureCtx {
@@ -120,47 +126,18 @@ void extend_man_captures(CaptureCtx& ctx) {
 }
 
 void extend_king_captures(CaptureCtx& ctx) {
-    bool extended = false;
-
-    for (Dir d : ALL_DIRS) {
-        // Slide from cur_sq through empty squares until we hit a piece,
-        // using the pre-computed king ray table.
-        const KingRay& scan_ray = king_ray(ctx.cur_sq, d);
-        for (std::uint8_t si = 0; si < scan_ray.length; ++si) {
-            const Square scan = scan_ray.squares[si];
-            // Friend (other than the piece's vacated origin) blocks this ray.
-            if (test(ctx.friend_bb, scan) && scan != ctx.from_sq) break;
-            // An enemy: capturable iff not already in the chain.
-            if (test(ctx.enemy_bb, scan)) {
-                if (test(ctx.captured_bb, scan)) break;  // blocked, not re-capture
-
-                const Square over = scan;
-                set(ctx.captured_bb, over);
-                ++ctx.captured_count;
-
-                // For each empty landing square strictly past `over`, recurse.
-                const KingRay& land_ray = king_ray(over, d);
-                for (std::uint8_t li = 0; li < land_ray.length; ++li) {
-                    const Square land = land_ray.squares[li];
-                    if (landing_blocked(ctx, land)) break;
-                    const Square saved = ctx.cur_sq;
-                    ctx.cur_sq         = land;
-                    extended           = true;
-
-                    extend_king_captures(ctx);
-
-                    ctx.cur_sq = saved;
-                }
-
-                --ctx.captured_count;
-                clear(ctx.captured_bb, over);
-                break;  // No more captures possible past `over` in this dir.
-            }
-            // Empty square (or our own vacated origin): keep sliding.
-        }
+    bool extended=false;
+    const Bitboard occ=ctx.occ&~square_bb(ctx.from_sq);
+    for(int d=0;d<4;d++){
+        Bitboard hits=mtdp_rays[ctx.cur_sq][d]&occ;if(!hits)continue;
+        const Square over=mtdp_first(hits,d);
+        if(!test(ctx.enemy_bb,over)||test(ctx.captured_bb,over))continue;
+        Bitboard lands=mtdp_prefix(over,d,occ);if(!lands)continue;
+        set(ctx.captured_bb,over);++ctx.captured_count;
+        while(lands){const Square land=mtdp_pop(lands,d);const Square saved=ctx.cur_sq;ctx.cur_sq=land;extended=true;extend_king_captures(ctx);ctx.cur_sq=saved;}
+        --ctx.captured_count;clear(ctx.captured_bb,over);
     }
-
-    if (!extended && ctx.captured_count > 0) emit_chain(ctx);
+    if(!extended&&ctx.captured_count>0)emit_chain(ctx);
 }
 
 void generate_captures(const Position& pos, MoveList& out) {
@@ -182,9 +159,10 @@ void generate_captures(const Position& pos, MoveList& out) {
     // nothing. Computed as O(1) bitboard ops via brick-layout-aware
     // `reach_all_dirs` (cf bitboard.hpp), replacing the iterate-and-set
     // loop that was ~4×popcount(enemy) ops.
-    const Bitboard enemy_reach = reach_all_dirs(ctx.enemy_bb);
-
-    Bitboard threat_men = pos.men_of(ctx.us) & enemy_reach;
+    const Bitboard empty = (~ctx.occ) & PLAYABLE_BB;
+    const Bitboard enemy = ctx.enemy_bb;
+    const Bitboard starts = shift_nw(shift_nw(empty)&enemy) | shift_ne(shift_ne(empty)&enemy) | shift_sw(shift_sw(empty)&enemy) | shift_se(shift_se(empty)&enemy);
+    Bitboard threat_men = pos.men_of(ctx.us) & starts;
 
     // Early-skip : when we have no kings and no man is adjacent to any
     // enemy, there is no possible capture in this position. Skip the
@@ -349,25 +327,9 @@ bool has_any_capture(const Position& pos, Color us) noexcept {
        | (shift_se(shift_se(men) & enemy) & empty)) != 0)
         return true;
 
-    // King captures : slide through empties along each ray; the first PIECE hit,
-    // if it is an ENEMY with an empty square immediately beyond, is capturable.
-    Bitboard kings = pos.kings_of(us);
-    while (kings) {
-        const Square from = pop_lsb(kings);
-        for (Dir d : ALL_DIRS) {
-            const KingRay& ray = king_ray(from, d);
-            for (std::uint8_t i = 0; i < ray.length; ++i) {
-                const Square sc = ray.squares[i];
-                if (test(friend_bb, sc)) break;            // own piece blocks the ray
-                if (test(enemy, sc)) {                      // enemy on the ray
-                    const KingRay& lr = king_ray(sc, d);
-                    if (lr.length > 0 && !test(occ, lr.squares[0])) return true;
-                    break;                                  // backed enemy / edge: no capture this dir
-                }
-                // empty square : keep sliding
-            }
-        }
-    }
+    // C: first blocker along each ray; landing immediately beyond must be empty.
+    Bitboard kings=pos.kings_of(us);
+    while(kings){const Square from=pop_lsb(kings);for(int d=0;d<4;++d){Bitboard hits=mtdp_rays[from][d]&occ;if(!hits)continue;Square q=mtdp_first(hits,d);if(!test(enemy,q))continue;auto suffix=mtdp_rays[q][d];if(suffix && test(empty,mtdp_first(suffix,d)))return true;}}
     return false;
 }
 
