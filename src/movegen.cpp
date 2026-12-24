@@ -57,6 +57,7 @@ struct CaptureCtx {
     Square         cur_sq{NO_SQUARE};
     Bitboard       captured_bb{0};
     std::uint8_t   captured_count{0};
+    bool           moving_king{false};
 
     MoveList* out{nullptr};
 
@@ -88,7 +89,7 @@ void emit_chain(CaptureCtx& ctx) {
     m.to           = ctx.cur_sq;
     m.num_captures = ctx.captured_count;
     m.captured     = ctx.captured_bb;   // already maintained during the chain
-    m.promotes = is_promotion_square(ctx.cur_sq, ctx.us);
+    m.promotes = !ctx.moving_king && is_promotion_square(ctx.cur_sq, ctx.us);
     for (const auto& existing : *ctx.out) {
         if (existing == m) return;
     }
@@ -178,6 +179,7 @@ void generate_captures(const Position& pos, MoveList& out) {
         extend_man_captures(ctx);
     }
 
+    ctx.moving_king = true;
     Bitboard kings = kings_us;
     while (kings) {
         const Square s = pop_lsb(kings);
